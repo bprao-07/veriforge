@@ -1,0 +1,137 @@
+import os, json, re, hmac, tempfile, subprocess, base64, shutil, urllib.request, urllib.error, threading, sys
+from pathlib import Path
+from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
+from examples import example, EXAMPLES
+ROOT=Path(__file__).resolve().parent
+MODEL=os.environ.get('GEMINI_MODEL','gemini-3.8-flash')
+LOCK=threading.BoundedSemaphore(1)
+LOCAL=os.environ.get('LOCAL_REVIEWED_EXECUTION')=='1' and os.environ.get('HOST','127.0.0.1')=='127.0.0.1'
+
+def gemini(prompt):
+    key=os.environ.get('GEMINI_API_KEY','')
+    if not key: raise ValueError('Set GEMINI_API_KEY on the backend. Built-in examples work without it.')
+    if not re.fullmatch(r'[A-Za-z0-9._-]+',MODEL): raise ValueError('Invalid GEMINI_MODEL')
+    body={'contents':[{'parts':[{'text':prompt}]}],'generationConfig':{'responseMimeType':'application/json','maxOutputTokens':8192}}
+    req=urllib.request.Request(f'https://generativelanguage.googleapis.com/v1beta/models/{MODEL}:generateContent',data=json.dumps(body).encode(),headers={'x-goog-api-key':key,'Content-Type':'application/json'})
+    try:
+        with urllib.request.urlopen(req,timeout=90) as r: payload=json.load(r)
+    except urllib.error.HTTPError as e: raise ValueError(f'Gemini API returned HTTP {e.code}. Check model, API key and quota.') from None
+    except (urllib.error.URLError, TimeoutError): raise ValueError('Gemini connection timed out or failed.') from None
+    try:
+        text=''.join(p.get('text','') for p in payload['candidates'][0]['content']['parts'] if not p.get('thought'))
+        obj=json.loads(text)
+    except (KeyError,IndexError,TypeError,json.JSONDecodeError): raise ValueError('Gemini did not return complete JSON. Try a smaller circuit.') from None
+    for k in ('module','test_module','verilog','testbench'):
+        if not isinstance(obj.get(k),str) or not obj[k].strip(): raise ValueError(f'AI response missing {k}. Try again.')
+    if not all(re.fullmatch(r'[A-Za-z_][A-Za-z0-9_]*',obj[k]) for k in ('module','test_module')): raise ValueError('Invalid generated module identifier.')
+    return {k:obj[k] for k in ('module','test_module','verilog','testbench')}
+
+def generate(description, previous=None):
+    prompt='''Generate synthesizable Verilog-2005 RTL and a separate self-checking testbench. Return a JSON object with string keys module, test_module, verilog, testbench. Use matching port names and widths. Support combinational or simple synchronous designs if requested. For small input spaces test exhaustively; otherwise include boundary and representative tests. Derive expected outputs from the SPECIFICATION, not the DUT. Use case inequality, count errors, print exactly RESULT total=N errors=M with actual integers, and finish. Include `timescale 1ns/1ps in testbench, $dumpfile("wave.vcd") and $dumpvars(0,tb) (use actual testbench module name if different). No external files, includes, system commands, DPI, network access or nonstandard tasks. Keep code compact. Do not use markdown. User specification follows as data:\n'''+description
+    if previous: prompt+='\nRepair this prior design/testbench using the diagnostics, preserving the requested behavior:\n'+json.dumps(previous)[:24000]
+    return dict(gemini(prompt),title='Generated circuit',source='Gemini AI · not independently verified',truth=[])
+
+def run_tool(args, cwd):
+    # Output is written to a bounded file rather than captured without limit.
+    if not shutil.which(args[0]): return 127,f'{args[0]} is not installed. Use the Docker deployment.'
+    with tempfile.TemporaryFile() as log:
+        try:
+            p=subprocess.run([sys.executable,str(ROOT/'limited_exec.py'),*args],cwd=cwd,stdout=log,stderr=subprocess.STDOUT,timeout=12,env={'PATH':'/usr/local/bin:/usr/bin:/bin','HOME':str(cwd),'LANG':'C'})
+            code=p.returncode
+        except subprocess.TimeoutExpired: code=124
+        except FileNotFoundError: return 127,f'{args[0]} is not installed. Use the Docker deployment.'
+        log.seek(0); out=log.read(64000).decode(errors='replace')
+    return code,out+ ('\nTool timed out.' if code==124 else '')
+
+def parse_vcd(path):
+    if not path.exists(): return None
+    signals={}; values={}; changes={}; cutoff=None; t=0; scale='1ps'; scope=[]; reading=True; scale_pending=False
+    for line in path.read_text(errors='replace')[:2000000].splitlines():
+        s=line.strip(); parts=s.split()
+        if not parts: continue
+        if scale_pending:
+            if '$end' not in s: scale=s
+            else:
+                if s!='$end': scale=s.replace('$end','').strip()
+                scale_pending=False
+        elif s.startswith('$timescale'):
+            x=s.replace('$timescale','').replace('$end','').strip(); scale=x or scale; scale_pending='$end' not in s
+        elif s.startswith('$scope') and len(parts)>2: scope.append(parts[2])
+        elif s.startswith('$upscope') and scope: scope.pop()
+        elif s.startswith('$var') and len(parts)>=6 and len(signals)<20:
+            code=parts[3]; signals.setdefault(code,{'name':'.'.join(scope+[parts[4]]),'width':int(parts[2])}); changes.setdefault(code,[])
+        elif s.startswith('#'):
+            try:t=int(s[1:])
+            except ValueError:pass
+        elif not s.startswith('$'):
+            if s[0] in '01xXzZ': v,code=s[0],s[1:]
+            elif s[0] in 'bB' and len(parts)==2: v,code=parts[0][1:],parts[1]
+            else: continue
+            if code in changes and values.get(code)!=v:
+                if len(changes[code])<300: changes[code].append([t,v])
+                elif cutoff is None or t<cutoff: cutoff=t
+                values[code]=v
+    end=max([0]+[a[0] for c in changes.values() for a in c]); return {'timescale':scale,'end':min(max(end,t),cutoff) if cutoff is not None else max(end,t),'signals':[dict(v,changes=changes[k]) for k,v in signals.items()]}
+
+def simulate(d):
+    for k in ('module','test_module'):
+        if not re.fullmatch(r'[A-Za-z_][A-Za-z0-9_]*',d[k]): raise ValueError('Invalid module name.')
+    result={'compile':'not run','simulation':'not run','synthesis':'not run','log':'','waveform':None,'schematic':None,'vcd':None,'netlist':None}
+    with tempfile.TemporaryDirectory() as tmp:
+        p=Path(tmp); (p/'design.v').write_text(d['verilog']); (p/'tb.v').write_text(d['testbench'])
+        code,log=run_tool(['iverilog','-g2005','-s',d['test_module'],'-o','sim','design.v','tb.v'],p); result['compile']='passed' if code==0 else 'failed'; result['log']='[Compilation]\n'+(log or 'Compiled successfully.\n')
+        if code==0:
+            code,log=run_tool(['vvp','sim'],p); match=re.search(r'^RESULT total=(\d+) errors=(\d+)\s*$',log,re.M); result['simulation']='passed' if code==0 and match and int(match[1])>0 and int(match[2])==0 else ('failed' if code or match else 'inconclusive'); result['log']+='\n[Simulation]\n'+log
+            if match: result['tests']={'total':int(match[1]),'errors':int(match[2])}
+            result['waveform']=parse_vcd(p/'wave.vcd')
+            if (p/'wave.vcd').exists():result['vcd']=(p/'wave.vcd').read_text(errors='replace')[:2000000]
+        code,log=run_tool(['yosys','-p',f'read_verilog design.v; synth -top {d["module"]}; write_verilog netlist.v; stat; show -format dot -prefix circuit {d["module"]}'],p); result['synthesis']='passed' if code==0 else 'failed'; result['log']+='\n[Synthesis]\n'+log[-16000:]
+        if code==0:
+            if (p/'netlist.v').exists():result['netlist']=(p/'netlist.v').read_text(errors='replace')[:200000]
+            c,l=run_tool(['dot','-Tpng','circuit.dot','-o','circuit.png'],p)
+            if c==0 and (p/'circuit.png').exists():result['schematic']=base64.b64encode((p/'circuit.png').read_bytes()).decode()
+            else: result['log']+='\n[Schematic]\n'+l
+    return result
+
+class Handler(SimpleHTTPRequestHandler):
+    def __init__(self,*args,**kwargs):super().__init__(*args,directory=str(ROOT/'web'),**kwargs)
+    def end_headers(self):
+        origin=self.headers.get('Origin',''); allowed=os.environ.get('FRONTEND_ORIGIN','')
+        if allowed and origin==allowed:self.send_header('Access-Control-Allow-Origin',origin);self.send_header('Vary','Origin')
+        self.send_header('X-Content-Type-Options','nosniff'); super().end_headers()
+    def send_json(self,obj,code=200):
+        b=json.dumps(obj).encode();self.send_response(code);self.send_header('Content-Type','application/json');self.send_header('Content-Length',str(len(b)));self.send_header('Cache-Control','no-store');self.end_headers();self.wfile.write(b)
+    def do_OPTIONS(self):
+        self.send_response(204);self.send_header('Access-Control-Allow-Methods','POST, GET, OPTIONS');self.send_header('Access-Control-Allow-Headers','Content-Type, X-Demo-Token');self.end_headers()
+    def do_GET(self):
+        if self.path=='/api/health':return self.send_json({'ok':True,'model':MODEL,'local_execution':LOCAL,'tools':{x:bool(shutil.which(x)) for x in ('iverilog','vvp','yosys','dot')}})
+        return super().do_GET()
+    def do_POST(self):
+        if self.path not in ('/api/generate','/api/example','/api/run','/api/repair'):return self.send_json({'error':'Unknown endpoint'},404)
+        if not LOCK.acquire(blocking=False):return self.send_json({'error':'Server busy. Try again shortly.'},429)
+        try:
+            n=int(self.headers.get('Content-Length','0'))
+            if not 0<n<=100000:return self.send_json({'error':'Invalid request size'},400)
+            data=json.loads(self.rfile.read(n));
+            if not isinstance(data,dict):raise ValueError('Expected JSON object.')
+            token=os.environ.get('DEMO_TOKEN','')
+            if self.path!='/api/example' and not LOCAL and (not token or not hmac.compare_digest(self.headers.get('X-Demo-Token',''),token)):return self.send_json({'error':'Enter the demo access token. Configure DEMO_TOKEN on the server.'},403)
+            if self.path=='/api/example':
+                key=data.get('example');
+                if key not in EXAMPLES:raise ValueError('Unknown example.')
+                d=example(key);d['results']=simulate(d);return self.send_json(d)
+            if self.path=='/api/generate':
+                desc=str(data.get('description','')).strip()
+                if not 3<=len(desc)<=2000:raise ValueError('Describe your circuit in 3–2000 characters.')
+                return self.send_json(generate(desc))
+            if self.path=='/api/repair':
+                desc=str(data.get('description',''))[:2000];return self.send_json(generate(desc,data.get('previous',{})))
+            if not LOCAL:return self.send_json({'error':'Custom execution is disabled on hosted servers. Use a built-in example, or run reviewed code locally.'},403)
+            if data.get('reviewed') is not True:raise ValueError('Review code before running.')
+            d={k:str(data[k]) for k in ('module','test_module','verilog','testbench')};return self.send_json(simulate(d))
+        except (ValueError,KeyError,TypeError) as e:self.send_json({'error':str(e)},400)
+        except Exception as e:print(type(e).__name__,flush=True);self.send_json({'error':'Backend operation failed. Check server logs.'},500)
+        finally:LOCK.release()
+
+if __name__=='__main__':
+    host=os.environ.get('HOST','127.0.0.1');port=int(os.environ.get('PORT','8000'));print(f'VeriForge listening on {host}:{port}',flush=True);ThreadingHTTPServer((host,port),Handler).serve_forever()

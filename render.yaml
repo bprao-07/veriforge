@@ -1,0 +1,13 @@
+services:
+  - type: web
+    name: veriforge
+    runtime: docker
+    plan: free
+    healthCheckPath: /api/health
+    envVars:
+      - key: GEMINI_API_KEY
+        sync: false
+      - key: DEMO_TOKEN
+        generateValue: true
+      - key: GEMINI_MODEL
+        value: gemini-3.8-flash
