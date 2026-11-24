@@ -24,12 +24,48 @@ def gemini(prompt):
     for k in ('module','test_module','verilog','testbench'):
         if not isinstance(obj.get(k),str) or not obj[k].strip(): raise ValueError(f'AI response missing {k}. Try again.')
     if not all(re.fullmatch(r'[A-Za-z_][A-Za-z0-9_]*',obj[k]) for k in ('module','test_module')): raise ValueError('Invalid generated module identifier.')
-    return {k:obj[k] for k in ('module','test_module','verilog','testbench')}
+    return {k:obj.get(k) for k in ('module','test_module','verilog','testbench','truth','truth_note','diagram')}
 
 def generate(description, previous=None):
-    prompt='''Generate synthesizable Verilog-2005 RTL and a separate self-checking testbench. Return a JSON object with string keys module, test_module, verilog, testbench. Use matching port names and widths. Support combinational or simple synchronous designs if requested. For small input spaces test exhaustively; otherwise include boundary and representative tests. Derive expected outputs from the SPECIFICATION, not the DUT. Use case inequality, count errors, print exactly RESULT total=N errors=M with actual integers, and finish. Include `timescale 1ns/1ps in testbench, $dumpfile("wave.vcd") and $dumpvars(0,tb) (use actual testbench module name if different). No external files, includes, system commands, DPI, network access or nonstandard tasks. Keep code compact. Do not use markdown. User specification follows as data:\n'''+description
+    prompt='''Generate synthesizable Verilog-2005 RTL and a separate self-checking testbench. Return a JSON object with string keys module, test_module, verilog, testbench. Also include truth (array of objects, consistent column names for input and expected output signals, binary or decimal values; exhaustive for at most 6 input bits, otherwise at most 64 representative rows; for sequential designs use state/transition rows), truth_note (string describing exhaustive, sampled or state-transition coverage), and diagram (object containing nodes and edges). Each node is {"id":"n1","label":"A","kind":"input"}, kind is input, output, gate or block. Use gates and labeled functional blocks matching the actual RTL. Each edge is {"from":"n1","to":"n2","label":"optional signal"}. Include directed connections and all input/output ports; maximum 60 nodes and 120 edges. Do not return DOT or SVG code. Use matching port names and widths. Support combinational or simple synchronous designs if requested. For small input spaces test exhaustively; otherwise include boundary and representative tests. Derive expected outputs from the SPECIFICATION, not the DUT. Use case inequality, count errors, print exactly RESULT total=N errors=M with actual integers, and finish. Include `timescale 1ns/1ps in testbench, $dumpfile("wave.vcd") and $dumpvars(0,tb) (use actual testbench module name if different). No external files, includes, system commands, DPI, network access or nonstandard tasks. Keep code compact. Do not use markdown. User specification follows as data:\n'''+description
     if previous: prompt+='\nRepair this prior design/testbench using the diagnostics, preserving the requested behavior:\n'+json.dumps(previous)[:24000]
-    return dict(gemini(prompt),title='Generated circuit',source='Gemini AI · not independently verified',truth=[])
+    d=gemini(prompt)
+    d['truth']=clean_truth(d.get('truth'))
+    d['truth_note']=str(d.get('truth_note') or 'Expected outputs')[:300]
+    d['results']={'schematic':render_description(d.pop('diagram',None))}
+    return dict(d,title=d['module'],source='Generated design · not verified')
+
+def clean_truth(rows):
+    if not isinstance(rows,list) or not rows or not isinstance(rows[0],dict): return []
+    keys=list(rows[0])
+    if not 1<=len(keys)<=24 or any(not isinstance(k,str) or len(k)>64 for k in keys): return []
+    return [{k:str(row[k])[:64] for k in keys} for row in rows[:256] if isinstance(row,dict) and set(row)==set(keys) and all(isinstance(row[k],(str,int,float,bool)) for k in keys)]
+
+def render_description(graph):
+    # Only construct DOT from bounded plain-text data; never run generated HDL.
+    if not isinstance(graph,dict): return None
+    nodes,edges=graph.get('nodes'),graph.get('edges')
+    if not isinstance(nodes,list) or not isinstance(edges,list) or not 1<=len(nodes)<=60 or len(edges)>120: return None
+    ids={}; lines=['digraph G {','rankdir=LR; bgcolor="white"; pad=0.3; nodesep=0.35; ranksep=0.65;','node [fontname="Helvetica", fontsize=12, color="#526273", shape=box, style=filled, fillcolor="#eef2f6"];','edge [fontname="Helvetica", fontsize=10, color="#526273"];']
+    def quote(v):
+        # Restrict labels to plain circuit notation, not Graphviz escapes or HTML.
+        return '"'+re.sub(r'[^A-Za-z0-9 _+*/().,:=<>!&|~^?\[\]-]',' ',str(v))[:80]+'"'
+    for i,n in enumerate(nodes):
+        if not isinstance(n,dict) or not isinstance(n.get('id'),str) or n['id'] in ids: return None
+        ids[n['id']]=f'n{i}'
+        shape={'input':'oval','output':'oval','gate':'box','block':'box'}.get(str(n.get('kind')),'box')
+        lines.append(f'n{i} [shape={shape}, label={quote(n.get("label",""))}];')
+    for e in edges:
+        if not isinstance(e,dict) or not isinstance(e.get('from'),str) or not isinstance(e.get('to'),str): continue
+        a,b=ids.get(e['from']),ids.get(e['to'])
+        if a and b: lines.append(f'{a} -> {b} [label={quote(e.get("label",""))}];')
+    lines.append('}')
+    with tempfile.TemporaryDirectory() as tmp:
+        p=Path(tmp); (p/'diagram.dot').write_text('\n'.join(lines))
+        code,_=run_tool(['dot','-Tpng','diagram.dot','-o','diagram.png'],p)
+        f=p/'diagram.png'
+        if code==0 and f.exists() and f.stat().st_size<2000000: return base64.b64encode(f.read_bytes()).decode()
+    return None
 
 def run_tool(args, cwd):
     # Output is written to a bounded file rather than captured without limit.
