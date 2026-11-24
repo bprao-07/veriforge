@@ -15,10 +15,12 @@ class ProviderError(ValueError):
         super().__init__(message)
         self.retryable=retryable
 
+REQUEST_STATE=threading.local()
+
 def request_json(url, body, headers, provider):
     req=urllib.request.Request(url,data=json.dumps(body).encode(),headers={**headers,'Content-Type':'application/json'})
     try:
-        with urllib.request.urlopen(req,timeout=18) as r:
+        with urllib.request.urlopen(req,timeout=max(0.1,min(18,getattr(REQUEST_STATE,"deadline",time.monotonic()+18)-time.monotonic()))) as r:
             return json.load(r)
     except urllib.error.HTTPError as e:
         code=e.code
@@ -58,27 +60,47 @@ def groq(prompt, model):
     except (KeyError,IndexError,TypeError): raise ProviderError('Groq returned no usable completion',True) from None
     return validate_design(text)
 
+def openrouter(prompt, model):
+    body={'model':model,'messages':[{'role':'user','content':prompt}],'max_tokens':8192,'temperature':0.2}
+    payload=request_json('https://openrouter.ai/api/v1/chat/completions',body,{'Authorization':'Bearer '+os.environ['OPENROUTER_API_KEY'].strip()},'OpenRouter')
+    try: text=payload['choices'][0]['message']['content']
+    except (KeyError,IndexError,TypeError): raise ProviderError('OpenRouter returned no usable completion',True) from None
+    if isinstance(text,str) and text.strip().startswith('```'):
+        text=re.sub(r'^```(?:json)?\s*|\s*```$', '', text.strip(), flags=re.I)
+    return validate_design(text)
+
+def model_list(primary, extra):
+    return list(dict.fromkeys(x.strip() for x in [primary,*extra.split(',')] if x.strip()))
+
 def generate_with_fallback(prompt):
     providers=[]
     if os.environ.get('GEMINI_API_KEY','').strip():
-        providers.append(('Gemini',MODEL,gemini,4))
+        providers.extend(('Gemini',m,gemini) for m in model_list(MODEL,os.environ.get('GEMINI_FALLBACK_MODEL','gemini-3.1-flash-lite')))
     if os.environ.get('GROQ_API_KEY','').strip():
-        providers.append(('Groq',os.environ.get('GROQ_MODEL','openai/gpt-oss-120b'),groq,1))
-    if not providers: raise ValueError('No generation provider configured. Add GEMINI_API_KEY and GROQ_API_KEY in Render.')
+        providers.extend(('Groq',m,groq) for m in model_list(os.environ.get('GROQ_MODEL','openai/gpt-oss-120b'),os.environ.get('GROQ_FALLBACK_MODELS','openai/gpt-oss-20b,qwen/qwen3.8-27b')))
+    if os.environ.get('OPENROUTER_API_KEY','').strip():
+        providers.extend(('OpenRouter',m,openrouter) for m in model_list(os.environ.get('OPENROUTER_MODEL','openrouter/free'),os.environ.get('OPENROUTER_FALLBACK_MODELS','')))
+    if not providers: raise ProviderError('No generation provider configured. Add API keys in Render.')
     errors=[]
-    for provider,model,call,attempts in providers:
-        for attempt in range(attempts):
-            try:
-                result=call(prompt,model)
-                print(f'Generation succeeded: {provider} / {model}',flush=True)
-                return result,provider
-            except ProviderError as e:
-                errors.append(f'{provider} attempt {attempt+1}/{attempts}: {e}')
-                print(errors[-1],flush=True)
-                if not e.retryable or attempt+1==attempts: break
-                time.sleep(2**attempt)
-    if not os.environ.get('GROQ_API_KEY','').strip(): errors.append('Groq fallback is not configured. Add GROQ_API_KEY in Render.')
-    raise ProviderError('Unable to generate the design. '+ ' | '.join(errors)+' Please try again after checking provider availability or configuration.')
+    deadline=time.monotonic()+540
+    REQUEST_STATE.deadline=deadline
+    try:
+        for provider,model,call in providers:
+            for attempt in range(4):
+                if time.monotonic()>=deadline:
+                    raise ProviderError('Overall generation time limit reached. '+ ' | '.join(errors))
+                try:
+                    result=call(prompt,model)
+                    print(f'Generation succeeded: {provider} / {model}',flush=True)
+                    return result,provider
+                except ProviderError as e:
+                    errors.append(f'{provider} / {model} attempt {attempt+1}/4: {e}')
+                    print(errors[-1],flush=True)
+                    if not e.retryable or attempt==3: break
+                    time.sleep(min(2**attempt,max(0,deadline-time.monotonic())))
+        raise ProviderError('All configured models failed. '+ ' | '.join(errors)+' Check provider availability, model access and quotas.')
+    finally:
+        del REQUEST_STATE.deadline
 
 # A conservative local filter saves API calls for plainly unrelated input.
 # The provider then performs semantic validation before generating any HDL.
